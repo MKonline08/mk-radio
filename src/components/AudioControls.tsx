@@ -13,7 +13,6 @@ export function AudioControls({ onToggleRecording }: Props) {
   const agcEnabled = useStore((s) => s.agcEnabled);
   const squelchLevel = useStore((s) => s.squelchLevel);
   const morseEnabled = useStore((s) => s.morseEnabled);
-  const colorScheme = useStore((s) => s.colorScheme);
   const connectionStatus = useStore((s) => s.connectionStatus);
 
   const setVolume = useStore((s) => s.setVolume);
@@ -21,7 +20,8 @@ export function AudioControls({ onToggleRecording }: Props) {
   const setAgcEnabled = useStore((s) => s.setAgcEnabled);
   const setSquelchLevel = useStore((s) => s.setSquelchLevel);
   const setMorseEnabled = useStore((s) => s.setMorseEnabled);
-  const setColorScheme = useStore((s) => s.setColorScheme);
+  const setTranslatorOpen = useStore((s) => s.setTranslatorOpen);
+  const translatorOpen = useStore((s) => s.translatorOpen);
 
   const [elapsed, setElapsed] = useState(0);
   const [bufferHealth, setBufferHealth] = useState(0);
@@ -112,16 +112,14 @@ export function AudioControls({ onToggleRecording }: Props) {
       </div>
 
       <div className="slider-row">
-        <label className="control-label">Palette</label>
-        <select
-          className="step-select wide"
-          value={colorScheme}
-          onChange={(e) => setColorScheme(e.target.value as typeof colorScheme)}
+        <label className="control-label">Translator</label>
+        <button
+          className={`action-btn ${translatorOpen ? 'on' : ''}`}
+          onClick={() => setTranslatorOpen(!translatorOpen)}
+          title="Russian / Ukrainian translator panel"
         >
-          <option value="classic">Classic</option>
-          <option value="thermal">Thermal</option>
-          <option value="viridis">Viridis</option>
-        </select>
+          {translatorOpen ? 'Hide РУ/УК' : 'Show РУ/УК'}
+        </button>
       </div>
 
       <div className="buffer-row" title="Audio buffered ahead of playback">

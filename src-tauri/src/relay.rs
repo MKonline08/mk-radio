@@ -66,6 +66,7 @@ pub async fn relay_connect(
     state.senders.insert(id, tx);
 
     // Outbound: queued commands from the frontend to the receiver.
+    let state_writer = state.inner().clone();
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             if write.send(msg).await.is_err() {
@@ -73,6 +74,9 @@ pub async fn relay_connect(
             }
         }
         let _ = write.close().await;
+        // A write failure retires the connection; leaving the sender registered
+        // would make later sends look as though they had succeeded.
+        state_writer.senders.remove(&id);
     });
 
     // Inbound: receiver frames forwarded to the frontend channel.
@@ -82,10 +86,7 @@ pub async fn relay_connect(
             let send_result = match result {
                 Ok(Message::Binary(data)) => on_frame.send(frame(FRAME_BINARY, &data)),
                 Ok(Message::Text(text)) => on_frame.send(frame(FRAME_TEXT, text.as_bytes())),
-                Ok(Message::Close(_)) => {
-                    let _ = on_frame.send(frame(FRAME_CLOSED, b""));
-                    break;
-                }
+                Ok(Message::Close(_)) => break,
                 Ok(_) => Ok(()),
                 Err(e) => {
                     let _ = on_frame.send(frame(FRAME_ERROR, e.to_string().as_bytes()));

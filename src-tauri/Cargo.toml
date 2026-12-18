@@ -1,6 +1,6 @@
 [package]
 name = "mk-radio"
-version = "0.1.0"
+version = "0.2.0"
 description = "MK Radio — software defined radio client for public internet receivers"
 authors = ["MK Radio"]
 edition = "2021"

@@ -20,6 +20,13 @@ export function WorldMap({ onConnect, onClose }: Props) {
   const receivers = useStore((s) => s.receivers);
   const activeReceiver = useStore((s) => s.activeReceiver);
 
+  // Held in refs so that re-tuning — which gives `onConnect` a new identity —
+  // does not rebuild eight hundred markers.
+  const connectRef = useRef(onConnect);
+  const closeRef = useRef(onClose);
+  connectRef.current = onConnect;
+  closeRef.current = onClose;
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el || mapRef.current) return;
@@ -29,6 +36,9 @@ export function WorldMap({ onConnect, onClose }: Props) {
       zoom: 2,
       worldCopyJump: true,
       attributionControl: true,
+      // The directory runs to hundreds of markers; one canvas beats that many
+      // SVG nodes by a wide margin.
+      preferCanvas: true,
     });
     mapRef.current = map;
 
@@ -63,36 +73,42 @@ export function WorldMap({ onConnect, onClose }: Props) {
         fillOpacity: 0.75,
       }).addTo(map);
 
-      const popup = document.createElement('div');
-      popup.className = 'map-popup';
-      popup.innerHTML = `
-        <div class="map-popup-name"></div>
-        <div class="map-popup-meta"></div>
-        <div class="map-popup-meta dim"></div>
-      `;
-      (popup.querySelector('.map-popup-name') as HTMLElement).textContent = r.name;
-      (popup.querySelectorAll('.map-popup-meta')[0] as HTMLElement).textContent =
-        `${r.location}, ${r.country}`;
-      (popup.querySelectorAll('.map-popup-meta')[1] as HTMLElement).textContent =
-        `${r.type.toUpperCase()} · ${r.bands ?? ''}`;
+      // Built when the marker is first opened rather than for every receiver
+      // in the directory.
+      marker.bindPopup(() => {
+        const popup = document.createElement('div');
+        popup.className = 'map-popup';
 
-      const button = document.createElement('button');
-      button.className = 'map-popup-btn';
-      button.textContent = r.type === 'kiwisdr' ? 'Connect' : 'Open interface';
-      button.onclick = () => {
-        onConnect(r);
-        onClose();
-      };
-      popup.appendChild(button);
+        const name = document.createElement('div');
+        name.className = 'map-popup-name';
+        name.textContent = r.name;
 
-      marker.bindPopup(popup);
+        const where = document.createElement('div');
+        where.className = 'map-popup-meta';
+        where.textContent = r.country ? `${r.location}, ${r.country}` : r.location;
+
+        const what = document.createElement('div');
+        what.className = 'map-popup-meta dim';
+        what.textContent = `${r.type.toUpperCase()} · ${r.bands ?? ''}`;
+
+        const button = document.createElement('button');
+        button.className = 'map-popup-btn';
+        button.textContent = r.type === 'kiwisdr' ? 'Connect' : 'Open interface';
+        button.onclick = () => {
+          connectRef.current(r);
+          closeRef.current();
+        };
+
+        popup.append(name, where, what, button);
+        return popup;
+      });
       markers.push(marker);
     }
 
     return () => {
       for (const m of markers) m.remove();
     };
-  }, [receivers, activeReceiver, onConnect, onClose]);
+  }, [receivers, activeReceiver]);
 
   return (
     <div className="map-overlay" onClick={onClose}>

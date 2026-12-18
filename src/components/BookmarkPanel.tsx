@@ -1,5 +1,4 @@
 import { useStore } from '../store';
-import { getReceiverById } from '../data/receivers';
 import type { DemodMode } from '../types';
 
 interface Props {
@@ -9,6 +8,9 @@ interface Props {
 export function BookmarkPanel({ onTune }: Props) {
   const bookmarks = useStore((s) => s.bookmarks);
   const removeBookmark = useStore((s) => s.removeBookmark);
+  // Most receivers come from the live directory, so the lookup has to run
+  // against the loaded list rather than the three built-in entries.
+  const receivers = useStore((s) => s.receivers);
 
   if (bookmarks.length === 0) {
     return (
@@ -25,7 +27,7 @@ export function BookmarkPanel({ onTune }: Props) {
       <div className="list-count">{bookmarks.length} saved</div>
       <div className="list-scroll">
         {bookmarks.map((b) => {
-          const rx = b.receiverId ? getReceiverById(b.receiverId) : undefined;
+          const rx = b.receiverId ? receivers.find((r) => r.id === b.receiverId) : undefined;
           return (
             <div key={b.id} className="bookmark-row">
               <button className="bookmark-main" onClick={() => onTune(b.frequency, b.mode)}>

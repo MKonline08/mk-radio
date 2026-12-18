@@ -9,25 +9,65 @@ import { StationBrowser } from './components/StationBrowser';
 import { BookmarkPanel } from './components/BookmarkPanel';
 import { AudioControls } from './components/AudioControls';
 import { WorldMap } from './components/WorldMap';
-import { KiwiSdrClient } from './services/kiwisdr';
+import { TranslatorPanel } from './components/TranslatorPanel';
+import { audioSpanKhz, KiwiSdrClient } from './services/kiwisdr';
 import { audioEngine } from './services/audio-engine';
 import { MorseDecoder } from './services/morse';
+import { spectrumFeed } from './services/spectrum-feed';
 import { fetchLiveReceivers } from './services/directory';
 import { staticReceivers } from './data/receivers';
-import { useStore } from './store';
-import type { DemodMode, Receiver } from './types';
+import { spanForZoom, useStore } from './store';
+import type { DemodMode, Receiver, SpectrumFrame } from './types';
 import './App.css';
 
 type SidebarTab = 'receivers' | 'stations' | 'bookmarks';
+
+/** Columns in a spectrum row synthesised from demodulated audio. */
+const AUDIO_FRAME_BINS = 256;
+/** Analyser byte range, matching AnalyserNode's default dB window. */
+const ANALYSER_MIN_DB = -100;
+const ANALYSER_MAX_DB = -30;
+
+/**
+ * Builds a spectrum row from the demodulated audio.
+ *
+ * Only used when the receiver supplies no waterfall channel. The result covers
+ * the passband rather than the band, and its levels are relative — the display
+ * labels it as such rather than passing it off as a calibrated measurement.
+ */
+function buildAudioFrame(
+  spectrum: Uint8Array,
+  sampleRate: number,
+  frequencyKhz: number,
+  mode: DemodMode
+): SpectrumFrame {
+  const [startKhz, endKhz] = audioSpanKhz(frequencyKhz, mode);
+  const binHz = sampleRate / (spectrum.length * 2);
+  const bins = new Uint8Array(AUDIO_FRAME_BINS);
+  const stepKhz = (endKhz - startKhz) / AUDIO_FRAME_BINS;
+
+  for (let i = 0; i < AUDIO_FRAME_BINS; i++) {
+    const rf = startKhz + (i + 0.5) * stepKhz;
+    const offsetHz = Math.abs(rf - frequencyKhz) * 1000;
+    const index = Math.min(spectrum.length - 1, Math.round(offsetHz / binHz));
+    const dbfs = ANALYSER_MIN_DB + (spectrum[index] / 255) * (ANALYSER_MAX_DB - ANALYSER_MIN_DB);
+    // Shift into the display's encoding, where byte - 255 reads as dBm.
+    bins[i] = Math.max(0, Math.min(255, Math.round(255 + dbfs - 30)));
+  }
+
+  return { bins, startKhz, endKhz, source: 'audio' };
+}
 
 export default function App() {
   const clientRef = useRef<KiwiSdrClient | null>(null);
   const morseRef = useRef(new MorseDecoder());
   const spectrumBufRef = useRef<Uint8Array>(new Uint8Array(1024));
+  const toastTimerRef = useRef<number | null>(null);
+  const directoryOnceRef = useRef(false);
+  const lastZoomSentRef = useRef<string>('');
 
   const [tab, setTab] = useState<SidebarTab>('receivers');
   const [mapOpen, setMapOpen] = useState(false);
-  const [waterfallBins, setWaterfallBins] = useState<Uint8Array | null>(null);
   const [externalReceiver, setExternalReceiver] = useState<Receiver | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -39,11 +79,18 @@ export default function App() {
   const squelchLevel = useStore((s) => s.squelchLevel);
   const morseEnabled = useStore((s) => s.morseEnabled);
   const morseText = useStore((s) => s.morseText);
+  const morseAlphabet = useStore((s) => s.morseAlphabet);
+  const morseWpm = useStore((s) => s.morseWpm);
   const callsign = useStore((s) => s.callsign);
   const connectionStatus = useStore((s) => s.connectionStatus);
   const connectionError = useStore((s) => s.connectionError);
   const activeReceiver = useStore((s) => s.activeReceiver);
   const recording = useStore((s) => s.recording);
+  const zoom = useStore((s) => s.zoom);
+  const centerKhz = useStore((s) => s.centerKhz);
+  const maxFreqKhz = useStore((s) => s.maxFreqKhz);
+  const waterfallSpeed = useStore((s) => s.waterfallSpeed);
+  const translatorOpen = useStore((s) => s.translatorOpen);
 
   const setFrequency = useStore((s) => s.setFrequency);
   const setMode = useStore((s) => s.setMode);
@@ -52,13 +99,21 @@ export default function App() {
   const setActiveReceiver = useStore((s) => s.setActiveReceiver);
   const setRecording = useStore((s) => s.setRecording);
   const setMorseText = useStore((s) => s.setMorseText);
+  const setMorseWpm = useStore((s) => s.setMorseWpm);
+  const setMorseAlphabet = useStore((s) => s.setMorseAlphabet);
   const setCallsign = useStore((s) => s.setCallsign);
   const setReceivers = useStore((s) => s.setReceivers);
   const setDirectoryStatus = useStore((s) => s.setDirectoryStatus);
+  const setMaxFreqKhz = useStore((s) => s.setMaxFreqKhz);
+  const setSpanSource = useStore((s) => s.setSpanSource);
 
   const showToast = useCallback((message: string) => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     setToast(message);
-    window.setTimeout(() => setToast(null), 4000);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 4000);
   }, []);
 
   const loadDirectory = useCallback(async () => {
@@ -73,6 +128,10 @@ export default function App() {
   }, [setReceivers, setDirectoryStatus]);
 
   useEffect(() => {
+    // StrictMode mounts effects twice in development; the directory is a 2 MB
+    // fetch, so it runs once either way.
+    if (directoryOnceRef.current) return;
+    directoryOnceRef.current = true;
     void loadDirectory();
   }, [loadDirectory]);
 
@@ -92,6 +151,33 @@ export default function App() {
     clientRef.current?.setSquelch(squelchLevel);
   }, [squelchLevel]);
 
+  useEffect(() => {
+    morseRef.current.setAlphabet(morseAlphabet);
+  }, [morseAlphabet]);
+
+  // Zoom and pan are receiver-side: the span is re-requested rather than
+  // cropped locally, so a narrow span arrives at full bin resolution. Dragging
+  // the display emits a stream of centres, hence the short debounce.
+  useEffect(() => {
+    const client = clientRef.current;
+    if (!client || connectionStatus !== 'connected') return;
+
+    const startKhz = Math.max(0, centerKhz - spanForZoom(maxFreqKhz, zoom) / 2);
+    const key = `${zoom}:${startKhz.toFixed(3)}`;
+    if (key === lastZoomSentRef.current) return;
+
+    const id = window.setTimeout(() => {
+      lastZoomSentRef.current = key;
+      client.setZoom(zoom, startKhz);
+    }, 70);
+    return () => window.clearTimeout(id);
+  }, [zoom, centerKhz, maxFreqKhz, connectionStatus]);
+
+  useEffect(() => {
+    if (connectionStatus !== 'connected') return;
+    clientRef.current?.setWfSpeed(waterfallSpeed);
+  }, [waterfallSpeed, connectionStatus]);
+
   // CW decoding runs off the played-back audio, so it works regardless of
   // whether the receiver supplies broadband waterfall data.
   useEffect(() => {
@@ -107,55 +193,48 @@ export default function App() {
       if (audioEngine.getSpectrum(buf)) {
         morseRef.current.process(buf, audioEngine.sampleRate, buf.length * 2, performance.now());
         setMorseText(morseRef.current.text);
+        setMorseWpm(morseRef.current.wpm);
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [morseEnabled, setMorseText]);
+  }, [morseEnabled, setMorseText, setMorseWpm]);
 
   // When the receiver sends no broadband waterfall, synthesise spectrum rows
   // from the demodulated audio so the display still reflects live signal.
   useEffect(() => {
     if (connectionStatus !== 'connected') return;
     let raf = 0;
-    let lastWaterfallAt = 0;
+    let lastPushAt = 0;
 
     const tick = (now: number) => {
-      if (now - lastWaterfallAt > 60) {
-        lastWaterfallAt = now;
-        const buf = spectrumBufRef.current;
-        if (buf.length !== audioEngine.spectrumSize) {
-          spectrumBufRef.current = new Uint8Array(audioEngine.spectrumSize);
-        }
-        if (audioEngine.getSpectrum(spectrumBufRef.current)) {
-          setWaterfallBins((prev) => {
-            // A real waterfall feed overrides this; only fill in when absent.
-            if (prev && (prev as Uint8Array & { fromReceiver?: boolean }).fromReceiver) return prev;
-            const src = spectrumBufRef.current;
-            const out = new Uint8Array(src.length);
-            // AnalyserNode bytes are 0..255 over the dynamic range; shift into
-            // the dB-encoded form the display expects (value - 255 = dBm).
-            for (let i = 0; i < src.length; i++) {
-              out[i] = Math.max(0, Math.min(255, 125 + Math.round(src[i] * 0.5)));
-            }
-            return out;
-          });
-        }
-      }
       raf = requestAnimationFrame(tick);
+      if (now - lastPushAt < 60) return;
+      lastPushAt = now;
+
+      if (clientRef.current?.hasWaterfall) return;
+      if (spectrumBufRef.current.length !== audioEngine.spectrumSize) {
+        spectrumBufRef.current = new Uint8Array(audioEngine.spectrumSize);
+      }
+      if (!audioEngine.getSpectrum(spectrumBufRef.current)) return;
+
+      const { frequency: freq, mode: m } = useStore.getState();
+      setSpanSource('audio');
+      spectrumFeed.push(buildAudioFrame(spectrumBufRef.current, audioEngine.sampleRate, freq, m));
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [connectionStatus]);
+  }, [connectionStatus, setSpanSource]);
 
   const disconnect = useCallback(() => {
     clientRef.current?.close();
     clientRef.current = null;
     audioEngine.flush();
+    spectrumFeed.clear();
+    lastZoomSentRef.current = '';
     setConnectionStatus('disconnected');
     setActiveReceiver(null);
-    setWaterfallBins(null);
     setSignalDbm(-130);
   }, [setConnectionStatus, setActiveReceiver, setSignalDbm]);
 
@@ -168,7 +247,10 @@ export default function App() {
 
       clientRef.current?.close();
       clientRef.current = null;
-      setWaterfallBins(null);
+      spectrumFeed.clear();
+      lastZoomSentRef.current = '';
+      morseRef.current.reset();
+      setSignalDbm(-130);
       setActiveReceiver(receiver);
       setConnectionStatus('connecting');
 
@@ -182,11 +264,17 @@ export default function App() {
       const client = new KiwiSdrClient({
         onAudio: (samples, rate) => audioEngine.push(samples, rate),
         onWaterfall: (bins) => {
-          const tagged = bins.slice() as Uint8Array & { fromReceiver?: boolean };
-          tagged.fromReceiver = true;
-          setWaterfallBins(tagged);
+          const span = spanForZoom(client.spanMaxKhz, client.currentZoom);
+          setSpanSource('receiver');
+          spectrumFeed.push({
+            bins,
+            startKhz: client.currentStartKhz,
+            endKhz: client.currentStartKhz + span,
+            source: 'receiver',
+          });
         },
         onSignal: (dbm) => setSignalDbm(dbm),
+        onSpan: (maxKhz) => setMaxFreqKhz(maxKhz),
         onError: (message) => {
           setConnectionStatus('error', message);
           showToast(message);
@@ -201,8 +289,22 @@ export default function App() {
 
       clientRef.current = client;
 
+      const { zoom: z, centerKhz: center, maxFreqKhz: maxKhz, waterfallSpeed: speed } =
+        useStore.getState();
+      const startKhz = Math.max(0, center - spanForZoom(maxKhz, z) / 2);
+      lastZoomSentRef.current = `${z}:${startKhz.toFixed(3)}`;
+
       try {
-        await client.connect({ receiver, frequency, mode, callsign });
+        await client.connect({
+          receiver,
+          frequency,
+          mode,
+          callsign,
+          outputRate: audioEngine.sampleRate,
+          zoom: z,
+          startKhz,
+          wfSpeed: speed,
+        });
         setConnectionStatus('connected');
         client.setAgc(agcEnabled);
         showToast(`Connected to ${receiver.name}`);
@@ -216,7 +318,18 @@ export default function App() {
         clientRef.current = null;
       }
     },
-    [frequency, mode, callsign, agcEnabled, setActiveReceiver, setConnectionStatus, setSignalDbm, showToast]
+    [
+      frequency,
+      mode,
+      callsign,
+      agcEnabled,
+      setActiveReceiver,
+      setConnectionStatus,
+      setSignalDbm,
+      setMaxFreqKhz,
+      setSpanSource,
+      showToast,
+    ]
   );
 
   const tune = useCallback(
@@ -263,13 +376,11 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       clientRef.current?.close();
       void audioEngine.close();
     };
   }, []);
-
-  const spanStart = 0;
-  const spanEnd = 30000;
 
   return (
     <div className="app">
@@ -315,12 +426,7 @@ export default function App() {
         </aside>
 
         <main className="main-area">
-          <WaterfallDisplay
-            latestBins={waterfallBins}
-            spanStartKhz={spanStart}
-            spanEndKhz={spanEnd}
-            onTune={(f) => tune(f)}
-          />
+          <WaterfallDisplay onTune={(f) => tune(f)} />
 
           {connectionError && (
             <div className="error-banner">
@@ -332,11 +438,23 @@ export default function App() {
             <div className="morse-panel">
               <div className="morse-head">
                 <span>CW decoder</span>
-                <span className="morse-wpm">~{morseRef.current.wpm} WPM</span>
+                <div className="morse-head-right">
+                  <label className="toggle compact" title="Write decoded Morse as Cyrillic letters">
+                    <input
+                      type="checkbox"
+                      checked={morseAlphabet === 'cyrillic'}
+                      onChange={(e) => setMorseAlphabet(e.target.checked ? 'cyrillic' : 'latin')}
+                    />
+                    <span>Cyrillic</span>
+                  </label>
+                  <span className="morse-wpm">~{morseWpm} WPM</span>
+                </div>
               </div>
               <div className="morse-text">{morseText || 'Listening for Morse…'}</div>
             </div>
           )}
+
+          {translatorOpen && <TranslatorPanel />}
 
           <div className="bottom-bar">
             <ControlPanel onTune={(f) => tune(f)} onModeChange={changeMode} />
@@ -355,7 +473,7 @@ export default function App() {
         <span>
           {frequency.toFixed(2)} kHz · {mode.toUpperCase()}
         </span>
-        <span className="status-bar-right">MK Radio v0.1.0</span>
+        <span className="status-bar-right">MK Radio v0.2.0</span>
       </footer>
 
       {mapOpen && <WorldMap onConnect={connect} onClose={() => setMapOpen(false)} />}

@@ -1,17 +1,56 @@
-const MORSE_TABLE: Record<string, string> = {
-  '.-': 'A', '-...': 'B', '-.-.': 'C', '-..': 'D', '.': 'E', '..-.': 'F',
-  '--.': 'G', '....': 'H', '..': 'I', '.---': 'J', '-.-': 'K', '.-..': 'L',
-  '--': 'M', '-.': 'N', '---': 'O', '.--.': 'P', '--.-': 'Q', '.-.': 'R',
-  '...': 'S', '-': 'T', '..-': 'U', '...-': 'V', '.--': 'W', '-..-': 'X',
-  '-.--': 'Y', '--..': 'Z',
+import type { MorseAlphabet } from '../types';
+
+/** Patterns shared by both alphabets: digits, punctuation and prosigns. */
+const SHARED_TABLE: Record<string, string> = {
   '-----': '0', '.----': '1', '..---': '2', '...--': '3', '....-': '4',
   '.....': '5', '-....': '6', '--...': '7', '---..': '8', '----.': '9',
   '.-.-.-': '.', '--..--': ',', '..--..': '?', '-..-.': '/', '-....-': '-',
   '-.--.': '(', '-.--.-': ')', '.-...': '&', '---...': ':', '-.-.-.': ';',
   '-...-': '=', '.-.-.': '+', '.--.-.': '@', '.----.': "'", '.-..-.': '"',
   '...-..-': '$', '..--.-': '_', '...-.-': '<SK>', '-.-.-': '<KA>',
-  '.-.-': '<AA>', '....-.': '<SN>', '-.--.--': '<KN>',
+  '....-.': '<SN>', '-.--.--': '<KN>',
 };
+
+const LATIN_TABLE: Record<string, string> = {
+  ...SHARED_TABLE,
+  '.-': 'A', '-...': 'B', '-.-.': 'C', '-..': 'D', '.': 'E', '..-.': 'F',
+  '--.': 'G', '....': 'H', '..': 'I', '.---': 'J', '-.-': 'K', '.-..': 'L',
+  '--': 'M', '-.': 'N', '---': 'O', '.--.': 'P', '--.-': 'Q', '.-.': 'R',
+  '...': 'S', '-': 'T', '..-': 'U', '...-': 'V', '.--': 'W', '-..-': 'X',
+  '-.--': 'Y', '--..': 'Z',
+  '.-.-': '<AA>',
+};
+
+/**
+ * Russian Morse ("русская азбука Морзе") assigns the same dot/dash patterns to
+ * Cyrillic letters. A Russian operator sending Я keys `.-.-`, which a Latin
+ * table cannot represent at all — hence the second table rather than a
+ * transliteration of the first.
+ */
+const CYRILLIC_TABLE: Record<string, string> = {
+  ...SHARED_TABLE,
+  '.-': 'А', '-...': 'Б', '.--': 'В', '--.': 'Г', '-..': 'Д', '.': 'Е',
+  '...-': 'Ж', '--..': 'З', '..': 'И', '.---': 'Й', '-.-': 'К', '.-..': 'Л',
+  '--': 'М', '-.': 'Н', '---': 'О', '.--.': 'П', '.-.': 'Р', '...': 'С',
+  '-': 'Т', '..-': 'У', '..-.': 'Ф', '....': 'Х', '-.-.': 'Ц', '---.': 'Ч',
+  '----': 'Ш', '--.-': 'Щ', '-..-': 'Ь', '-.--': 'Ы', '..-..': 'Э',
+  '..--': 'Ю', '.-.-': 'Я',
+};
+
+export const MORSE_TABLES: Record<MorseAlphabet, Record<string, string>> = {
+  latin: LATIN_TABLE,
+  cyrillic: CYRILLIC_TABLE,
+};
+
+/** Letter -> pattern, for the reference table in the translator panel. */
+export function morseReference(alphabet: MorseAlphabet): [string, string][] {
+  const table = MORSE_TABLES[alphabet];
+  const pairs: [string, string][] = [];
+  for (const [pattern, letter] of Object.entries(table)) {
+    if (letter.length === 1 && !/[0-9]/.test(letter)) pairs.push([letter, pattern]);
+  }
+  return pairs.sort((a, b) => a[0].localeCompare(b[0], alphabet === 'cyrillic' ? 'ru' : 'en'));
+}
 
 interface Pulse {
   on: boolean;
@@ -33,6 +72,20 @@ export class MorseDecoder {
   private pending = '';
   private output = '';
   private lastSampleTime = 0;
+  private table: Record<string, string> = LATIN_TABLE;
+  private alphabet: MorseAlphabet = 'latin';
+
+  setAlphabet(alphabet: MorseAlphabet): void {
+    if (alphabet === this.alphabet) return;
+    this.alphabet = alphabet;
+    this.table = MORSE_TABLES[alphabet];
+    this.pending = '';
+    this.output = '';
+  }
+
+  get currentAlphabet(): MorseAlphabet {
+    return this.alphabet;
+  }
 
   /** Feed one spectrum frame. `bins` is byte FFT magnitude data. */
   process(bins: Uint8Array, sampleRate: number, fftSize: number, timeMs: number): void {
@@ -113,7 +166,7 @@ export class MorseDecoder {
 
   private flushSymbol(): void {
     if (!this.pending) return;
-    this.output += MORSE_TABLE[this.pending] ?? '';
+    this.output += this.table[this.pending] ?? '';
     this.pending = '';
     if (this.output.length > 2000) this.output = this.output.slice(-1500);
   }

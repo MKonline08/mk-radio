@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../store';
 import type { DemodMode } from '../types';
 
@@ -25,10 +25,12 @@ export function ControlPanel({ onTune, onModeChange }: Props) {
   const connectionStatus = useStore((s) => s.connectionStatus);
   const addBookmark = useStore((s) => s.addBookmark);
   const activeReceiver = useStore((s) => s.activeReceiver);
+  const maxFreqKhz = useStore((s) => s.maxFreqKhz);
 
   const [draft, setDraft] = useState(frequency.toFixed(2));
   const [step, setStep] = useState(1);
   const [editing, setEditing] = useState(false);
+  const freqBoxRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!editing) setDraft(frequency.toFixed(2));
@@ -37,7 +39,7 @@ export function ControlPanel({ onTune, onModeChange }: Props) {
   const commit = () => {
     const parsed = parseFloat(draft.replace(/,/g, ''));
     setEditing(false);
-    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 30000) {
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= maxFreqKhz) {
       onTune(parsed);
     } else {
       setDraft(frequency.toFixed(2));
@@ -46,13 +48,22 @@ export function ControlPanel({ onTune, onModeChange }: Props) {
 
   const nudge = (direction: number) => {
     const next = Math.round((frequency + direction * step) * 100) / 100;
-    if (next > 0 && next <= 30000) onTune(next);
+    if (next > 0 && next <= maxFreqKhz) onTune(next);
   };
 
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    nudge(e.deltaY < 0 ? 1 : -1);
-  };
+  // React binds wheel listeners passively, which makes preventDefault throw a
+  // console error, so this one is bound by hand.
+  useEffect(() => {
+    const el = freqBoxRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const next = Math.round((frequency + (e.deltaY < 0 ? 1 : -1) * step) * 100) / 100;
+      if (next > 0 && next <= maxFreqKhz) onTune(next);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [frequency, step, maxFreqKhz, onTune]);
 
   const saveBookmark = () => {
     const name = window.prompt('Bookmark name:', `${frequency.toFixed(2)} kHz ${mode.toUpperCase()}`);
@@ -66,7 +77,7 @@ export function ControlPanel({ onTune, onModeChange }: Props) {
   return (
     <div className="control-panel">
       <div className="freq-block">
-        <div className="freq-display" onWheel={handleWheel}>
+        <div className="freq-display" ref={freqBoxRef}>
           <input
             className="freq-input"
             value={draft}

@@ -6,13 +6,23 @@ const SND_TAG = 0x534e44; // 'SND'
 const WF_TAG = 0x572f46; // 'W/F'
 const MSG_TAG = 0x4d5347; // 'MSG'
 
+/** Bins in one waterfall row, fixed by the KiwiSDR protocol. */
+export const WF_BINS = 1024;
+/** Deepest zoom the receiver accepts. */
+export const KIWI_MAX_ZOOM = 14;
+/** Span assumed until the receiver reports its own bandwidth. */
+export const DEFAULT_MAX_FREQ_KHZ = 30000;
+
 export interface KiwiEvents {
   onAudio?: (samples: Int16Array, sampleRate: number) => void;
+  /** One waterfall row, dB-encoded bytes, covering the current zoom span. */
   onWaterfall?: (bins: Uint8Array) => void;
   onSignal?: (dbm: number) => void;
   onStatus?: (status: 'connecting' | 'connected' | 'disconnected') => void;
   onError?: (message: string) => void;
   onInfo?: (info: Record<string, string>) => void;
+  /** Fires once the receiver reports the frequency range it covers. */
+  onSpan?: (maxFreqKhz: number) => void;
 }
 
 export interface KiwiConnectOptions {
@@ -20,6 +30,14 @@ export interface KiwiConnectOptions {
   frequency: number;
   mode: DemodMode;
   callsign?: string;
+  /** Playback sample rate, reported to the receiver's rate-adjust logic. */
+  outputRate?: number;
+  /** Initial waterfall zoom level. */
+  zoom?: number;
+  /** Left edge of the initial waterfall span, in kHz. */
+  startKhz?: number;
+  /** Waterfall row rate, 1 (1 Hz) to 4 (fast). */
+  wfSpeed?: number;
 }
 
 /** Passband edges in Hz relative to the tuned carrier, per demodulation mode. */
@@ -38,6 +56,23 @@ export function filterForMode(mode: DemodMode): [number, number] {
   return MODE_FILTERS[mode] ?? MODE_FILTERS.am;
 }
 
+/**
+ * Span the audio-derived spectrum covers, in kHz.
+ *
+ * With no waterfall channel the display falls back to an FFT of the
+ * demodulated audio, which only contains the passband the receiver is tuned
+ * to — on one side of the carrier for single sideband, both for AM and FM.
+ * The display and the frame builder have to agree exactly, so both take the
+ * span from here.
+ */
+export function audioSpanKhz(frequencyKhz: number, mode: DemodMode): [number, number] {
+  const [low, high] = filterForMode(mode);
+  const edgeKhz = (Math.max(300, Math.abs(low), Math.abs(high)) * 1.15) / 1000;
+  if (low >= 0) return [frequencyKhz, frequencyKhz + edgeKhz];
+  if (high <= 0) return [frequencyKhz - edgeKhz, frequencyKhz];
+  return [frequencyKhz - edgeKhz, frequencyKhz + edgeKhz];
+}
+
 export class KiwiSdrClient {
   private snd: RelaySocket | null = null;
   private wf: RelaySocket | null = null;
@@ -48,6 +83,10 @@ export class KiwiSdrClient {
   private closing = false;
   private keepAlive: number | null = null;
   private sawAudio = false;
+  private sawWaterfall = false;
+  private maxFreqKhz = DEFAULT_MAX_FREQ_KHZ;
+  private zoom = 0;
+  private startKhz = 0;
 
   constructor(events: KiwiEvents) {
     this.events = events;
@@ -57,14 +96,25 @@ export class KiwiSdrClient {
     return this.snd?.isOpen ?? false;
   }
 
+  /** True once at least one broadband waterfall row has arrived. */
+  get hasWaterfall(): boolean {
+    return this.sawWaterfall;
+  }
+
+  get spanMaxKhz(): number {
+    return this.maxFreqKhz;
+  }
+
   async connect(opts: KiwiConnectOptions): Promise<void> {
     this.closing = false;
     this.sawAudio = false;
+    this.sawWaterfall = false;
     this.decoder.reset();
 
     const stamp = Math.floor(Date.now() / 1000);
     const base = `ws://${opts.receiver.url}:${opts.receiver.port}/kiwi/${stamp}`;
     const auth = `SET auth t=kiwi p=${opts.callsign ?? ''}`;
+    const outRate = Math.round(opts.outputRate && opts.outputRate > 8000 ? opts.outputRate : 48000);
 
     this.events.onStatus?.('connecting');
 
@@ -86,7 +136,7 @@ export class KiwiSdrClient {
     this.snd = snd;
 
     snd.send(auth);
-    snd.send('SET AR OK in=12000 out=48000');
+    snd.send(`SET AR OK in=12000 out=${outRate}`);
     snd.send('SET squelch=0 max=0');
     snd.send('SET agc=1 hang=0 thresh=-100 slope=6 decay=1000 manGain=50');
     snd.send('SET compression=1');
@@ -103,10 +153,10 @@ export class KiwiSdrClient {
 
       wf.send(auth);
       wf.send('SET send_dB=1');
-      wf.send('SET zoom=0 start=0');
       wf.send('SET maxdb=-10 mindb=-110');
-      wf.send('SET wf_speed=4');
       wf.send('SET interp=13');
+      this.setWfSpeed(opts.wfSpeed ?? 3);
+      this.setZoom(opts.zoom ?? 0, opts.startKhz ?? 0);
     } catch {
       this.wf = null;
     }
@@ -151,10 +201,14 @@ export class KiwiSdrClient {
       this.handleText(this.text.decode(data.subarray(3)).trim());
       return;
     }
-    if (tag !== WF_TAG || data.length < 17) return;
+    // Header is 'W/F ' plus three 32-bit words (x_bin, flags/zoom, sequence).
+    if (tag !== WF_TAG || data.length <= 16) return;
 
     const bins = data.subarray(16);
-    if (bins.length > 0) this.events.onWaterfall?.(new Uint8Array(bins));
+    if (bins.length > 0) {
+      this.sawWaterfall = true;
+      this.events.onWaterfall?.(new Uint8Array(bins));
+    }
   }
 
   private handleText(raw: string): void {
@@ -181,6 +235,19 @@ export class KiwiSdrClient {
     if (info.sample_rate) {
       const rate = parseFloat(info.sample_rate);
       if (Number.isFinite(rate) && rate > 1000) this.audioRate = rate;
+    }
+
+    // The receiver reports the span it covers in Hz; everything about zoom and
+    // the frequency scale is derived from it rather than assuming 0-30 MHz.
+    const bandwidth = parseFloat(info.bandwidth ?? '');
+    const centerFreq = parseFloat(info.center_freq ?? '');
+    if (Number.isFinite(bandwidth) && bandwidth > 100000) {
+      const topHz = Number.isFinite(centerFreq) ? centerFreq + bandwidth / 2 : bandwidth;
+      const maxKhz = Math.round(topHz / 1000);
+      if (maxKhz > 100 && maxKhz !== this.maxFreqKhz) {
+        this.maxFreqKhz = maxKhz;
+        this.events.onSpan?.(maxKhz);
+      }
     }
 
     if (info.too_busy === '1' || info.too_busy === 'true') {
@@ -217,8 +284,38 @@ export class KiwiSdrClient {
     this.snd?.send(`SET squelch=${level > 0 ? 1 : 0} max=${level}`);
   }
 
-  setZoom(zoom: number, start: number): void {
-    this.wf?.send(`SET zoom=${zoom} start=${start}`);
+  /**
+   * Sets the waterfall span.
+   *
+   * `start` is not a frequency: the receiver counts in bins of the deepest
+   * zoom level, so a left edge in kHz has to be converted first. Span at zoom
+   * `z` is `maxFreqKhz / 2^z`, always delivered as {@link WF_BINS} bins.
+   */
+  setZoom(zoom: number, startKhz: number): void {
+    const z = Math.min(KIWI_MAX_ZOOM, Math.max(0, Math.round(zoom)));
+    const span = this.maxFreqKhz / Math.pow(2, z);
+    const start = Math.min(Math.max(0, startKhz), Math.max(0, this.maxFreqKhz - span));
+    this.zoom = z;
+    this.startKhz = start;
+
+    const counter = Math.round(
+      (start / this.maxFreqKhz) * Math.pow(2, KIWI_MAX_ZOOM) * WF_BINS
+    );
+    this.wf?.send(`SET zoom=${z} start=${counter}`);
+  }
+
+  /** Waterfall row rate: 1 = 1 Hz, 2 = slow, 3 = medium, 4 = fast. */
+  setWfSpeed(speed: number): void {
+    const s = Math.min(4, Math.max(1, Math.round(speed)));
+    this.wf?.send(`SET wf_speed=${s}`);
+  }
+
+  get currentZoom(): number {
+    return this.zoom;
+  }
+
+  get currentStartKhz(): number {
+    return this.startKhz;
   }
 
   close(): void {
