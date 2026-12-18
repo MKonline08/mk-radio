@@ -230,7 +230,9 @@ export function glossText(text: string, language: SlavicLanguage): GlossToken[] 
       source: part,
       latin: transliterate(part, language),
       english: hit?.english ?? null,
-      matched: hit && hit.matched !== foldYo(normalize(part)) ? hit.matched : undefined,
+      matched: hit && hit.matched !== normalize(part) && hit.matched !== foldYo(normalize(part))
+        ? hit.matched
+        : undefined,
       digit,
     });
   }
@@ -277,7 +279,9 @@ export function digitGroups(text: string, language: SlavicLanguage): string[] {
     }
   }
   if (current) groups.push(current);
-  return groups;
+  // A lone digit is almost always a quantity in running speech; traffic read as
+  // digits comes in groups, so single digits are left out.
+  return groups.filter((group) => group.length > 1);
 }
 
 export interface ReverseHit {

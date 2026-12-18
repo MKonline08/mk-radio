@@ -4,7 +4,8 @@ import type { SpectrumFrame } from '../types';
 import { audioSpanKhz, filterForMode } from '../services/kiwisdr';
 import { spanForZoom, useStore } from '../store';
 
-const SPECTRUM_HEIGHT = 150;
+const SPECTRUM_MAX_HEIGHT = 150;
+const SPECTRUM_MIN_HEIGHT = 76;
 const SCALE_HEIGHT = 24;
 /** Absolute limits of the dB axis, beyond which contrast controls cannot go. */
 const DB_FLOOR_LIMIT = -140;
@@ -161,14 +162,20 @@ export function WaterfallDisplay({ onTune }: Props) {
       const { width, height } = entry.contentRect;
       setSize({
         width: Math.max(320, Math.floor(width)),
-        height: Math.max(SPECTRUM_HEIGHT + SCALE_HEIGHT + 80, Math.floor(height)),
+        height: Math.max(SPECTRUM_MIN_HEIGHT + SCALE_HEIGHT + 40, Math.floor(height)),
       });
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
-  const waterfallHeight = Math.max(80, size.height - SPECTRUM_HEIGHT - SCALE_HEIGHT);
+  // With the translator or the CW panel open there may be little room left, so
+  // the trace gives ground first and the waterfall keeps what is left.
+  const spectrumHeight = Math.min(
+    SPECTRUM_MAX_HEIGHT,
+    Math.max(SPECTRUM_MIN_HEIGHT, Math.floor(size.height * 0.42))
+  );
+  const waterfallHeight = Math.max(40, size.height - spectrumHeight - SCALE_HEIGHT);
 
   const freqToX = useCallback(
     (f: number) => ((f - spanStartKhz) / spanKhz) * size.width,
@@ -214,21 +221,24 @@ export function WaterfallDisplay({ onTune }: Props) {
     const total = bins.length;
     let cumulative = 0;
     let p10 = 0;
-    let p99 = 255;
+    let p998 = 255;
+    let found = false;
     for (let v = 0; v < 256; v++) {
       cumulative += hist[v];
       if (cumulative <= total * 0.1) p10 = v;
-      if (cumulative >= total * 0.99) {
-        p99 = v;
-        break;
+      // Near the very top of the distribution, so a handful of narrow carriers
+      // still fit inside the range instead of saturating against its ceiling.
+      if (!found && cumulative >= total * 0.998) {
+        p998 = v;
+        found = true;
       }
     }
 
     // Bytes are dB-encoded: value - 255 = dBm.
     const noise = p10 - 255;
-    const peak = p99 - 255;
+    const peak = p998 - 255;
     const targetFloor = Math.max(DB_FLOOR_LIMIT, noise - 4);
-    const targetCeil = Math.min(DB_CEIL_LIMIT, Math.max(peak + 8, targetFloor + 25));
+    const targetCeil = Math.min(DB_CEIL_LIMIT, Math.max(peak + 4, targetFloor + 30));
 
     const prev = autoRangeRef.current;
     autoRangeRef.current = prev
@@ -289,7 +299,7 @@ export function WaterfallDisplay({ onTune }: Props) {
 
       const dpr = window.devicePixelRatio || 1;
       const w = size.width;
-      const h = SPECTRUM_HEIGHT;
+      const h = spectrumHeight;
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.fillStyle = '#060a10';
@@ -380,7 +390,7 @@ export function WaterfallDisplay({ onTune }: Props) {
       ctx.lineWidth = 1;
       ctx.stroke();
     },
-    [activeRange, connectionStatus, size.width, smoothing, spanKhz, spanStartKhz]
+    [activeRange, connectionStatus, size.width, spectrumHeight, smoothing, spanKhz, spanStartKhz]
   );
 
   // Single animation frame drives both canvases.
@@ -455,7 +465,9 @@ export function WaterfallDisplay({ onTune }: Props) {
       ctx.stroke();
       const label =
         spanKhz > 2000 ? `${(f / 1000).toFixed(f % 1000 === 0 ? 0 : 2)} MHz` : f.toFixed(decimals);
-      ctx.fillText(label, x, 18);
+      // Labels at the very edges would be half cut off by the canvas border.
+      const half = ctx.measureText(label).width / 2;
+      ctx.fillText(label, Math.min(w - half - 2, Math.max(half + 2, x)), 18);
     }
     ctx.textAlign = 'left';
   }, [spanStartKhz, spanEndKhz, spanKhz, size.width]);
@@ -686,8 +698,8 @@ export function WaterfallDisplay({ onTune }: Props) {
           ref={spectrumRef}
           className="spectrum-canvas"
           width={Math.round(size.width * dpr)}
-          height={Math.round(SPECTRUM_HEIGHT * dpr)}
-          style={{ width: size.width, height: SPECTRUM_HEIGHT }}
+          height={Math.round(spectrumHeight * dpr)}
+          style={{ width: size.width, height: spectrumHeight }}
         />
         <canvas
           ref={scaleRef}

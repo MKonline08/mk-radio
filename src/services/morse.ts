@@ -47,9 +47,15 @@ export function morseReference(alphabet: MorseAlphabet): [string, string][] {
   const table = MORSE_TABLES[alphabet];
   const pairs: [string, string][] = [];
   for (const [pattern, letter] of Object.entries(table)) {
-    if (letter.length === 1 && !/[0-9]/.test(letter)) pairs.push([letter, pattern]);
+    if (letter.length === 1) pairs.push([letter, pattern]);
   }
-  return pairs.sort((a, b) => a[0].localeCompare(b[0], alphabet === 'cyrillic' ? 'ru' : 'en'));
+  // Letters, then digits, then punctuation — the order someone reads a CW
+  // table in. Plain localeCompare would lead with the punctuation marks.
+  const rank = (ch: string) => (/\p{L}/u.test(ch) ? 0 : /[0-9]/.test(ch) ? 1 : 2);
+  const locale = alphabet === 'cyrillic' ? 'ru' : 'en';
+  return pairs.sort(
+    (a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0], locale)
+  );
 }
 
 interface Pulse {
