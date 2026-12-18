@@ -105,6 +105,7 @@ export default function App() {
   const setReceivers = useStore((s) => s.setReceivers);
   const setDirectoryStatus = useStore((s) => s.setDirectoryStatus);
   const setMaxFreqKhz = useStore((s) => s.setMaxFreqKhz);
+  const setMaxZoom = useStore((s) => s.setMaxZoom);
   const setSpanSource = useStore((s) => s.setSpanSource);
 
   const showToast = useCallback((message: string) => {
@@ -275,6 +276,7 @@ export default function App() {
         },
         onSignal: (dbm) => setSignalDbm(dbm),
         onSpan: (maxKhz) => setMaxFreqKhz(maxKhz),
+        onZoomLimit: (limit) => setMaxZoom(limit),
         onError: (message) => {
           setConnectionStatus('error', message);
           showToast(message);
@@ -327,6 +329,7 @@ export default function App() {
       setConnectionStatus,
       setSignalDbm,
       setMaxFreqKhz,
+      setMaxZoom,
       setSpanSource,
       showToast,
     ]

@@ -103,6 +103,8 @@ export interface AppState {
   maxFreqKhz: number;
   /** Waterfall zoom level: span = maxFreqKhz / 2^zoom. */
   zoom: number;
+  /** Deepest zoom the connected receiver allows; some cap it well below 14. */
+  maxZoom: number;
   /** Centre of the displayed span, in kHz. */
   centerKhz: number;
   /** Keep the displayed span centred on the tuned frequency. */
@@ -140,6 +142,7 @@ export interface AppState {
   setColorScheme: (scheme: Settings['colorScheme']) => void;
 
   setMaxFreqKhz: (khz: number) => void;
+  setMaxZoom: (maxZoom: number) => void;
   setZoom: (zoom: number) => void;
   zoomBy: (delta: number, aroundKhz?: number) => void;
   setCenterKhz: (khz: number) => void;
@@ -197,6 +200,7 @@ export const useStore = create<AppState>((set, get) => ({
 
   maxFreqKhz: DEFAULT_MAX_FREQ_KHZ,
   zoom: 0,
+  maxZoom: MAX_ZOOM,
   centerKhz: DEFAULT_MAX_FREQ_KHZ / 2,
   followTuning: true,
   waterfallDirection: initialSettings.waterfallDirection,
@@ -259,8 +263,19 @@ export const useStore = create<AppState>((set, get) => ({
       centerKhz: clampCenter(followTuning ? frequency : centerKhz, khz, zoom),
     });
   },
+  setMaxZoom: (limit) => {
+    const maxZoom = Math.min(MAX_ZOOM, Math.max(0, Math.round(limit)));
+    const { zoom, maxFreqKhz, followTuning, frequency, centerKhz } = get();
+    const next = Math.min(zoom, maxZoom);
+    set({
+      maxZoom,
+      zoom: next,
+      centerKhz: clampCenter(followTuning ? frequency : centerKhz, maxFreqKhz, next),
+    });
+  },
   setZoom: (zoom) => {
-    const next = Math.min(MAX_ZOOM, Math.max(0, Math.round(zoom)));
+    const { maxZoom } = get();
+    const next = Math.min(maxZoom, Math.max(0, Math.round(zoom)));
     const { maxFreqKhz, followTuning, frequency, centerKhz } = get();
     set({
       zoom: next,
@@ -268,8 +283,8 @@ export const useStore = create<AppState>((set, get) => ({
     });
   },
   zoomBy: (delta, aroundKhz) => {
-    const { zoom, maxFreqKhz, centerKhz, followTuning, frequency } = get();
-    const next = Math.min(MAX_ZOOM, Math.max(0, zoom + Math.round(delta)));
+    const { zoom, maxZoom, maxFreqKhz, centerKhz, followTuning, frequency } = get();
+    const next = Math.min(maxZoom, Math.max(0, zoom + Math.round(delta)));
     if (next === zoom) return;
 
     // Zooming towards the cursor keeps the signal under it roughly in place.

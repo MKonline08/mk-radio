@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { spectrumFeed } from '../services/spectrum-feed';
 import type { SpectrumFrame } from '../types';
 import { audioSpanKhz, filterForMode } from '../services/kiwisdr';
-import { MAX_ZOOM, spanForZoom, useStore } from '../store';
+import { spanForZoom, useStore } from '../store';
 
 const SPECTRUM_HEIGHT = 150;
 const SCALE_HEIGHT = 24;
@@ -113,6 +113,7 @@ export function WaterfallDisplay({ onTune }: Props) {
   const zoom = useStore((s) => s.zoom);
   const centerKhz = useStore((s) => s.centerKhz);
   const maxFreqKhz = useStore((s) => s.maxFreqKhz);
+  const maxZoom = useStore((s) => s.maxZoom);
   const followTuning = useStore((s) => s.followTuning);
   const direction = useStore((s) => s.waterfallDirection);
   const waterfallSpeed = useStore((s) => s.waterfallSpeed);
@@ -560,7 +561,7 @@ export function WaterfallDisplay({ onTune }: Props) {
           <button
             className="wf-btn"
             onClick={() => zoomBy(1)}
-            disabled={zoom >= MAX_ZOOM || spanSource === 'audio'}
+            disabled={zoom >= maxZoom || spanSource === 'audio'}
             title="Zoom in (mouse wheel up over the display)"
           >
             +

@@ -23,6 +23,8 @@ export interface KiwiEvents {
   onInfo?: (info: Record<string, string>) => void;
   /** Fires once the receiver reports the frequency range it covers. */
   onSpan?: (maxFreqKhz: number) => void;
+  /** Deepest zoom this particular receiver allows. */
+  onZoomLimit?: (maxZoom: number) => void;
 }
 
 export interface KiwiConnectOptions {
@@ -85,6 +87,7 @@ export class KiwiSdrClient {
   private sawAudio = false;
   private sawWaterfall = false;
   private maxFreqKhz = DEFAULT_MAX_FREQ_KHZ;
+  private maxZoom = KIWI_MAX_ZOOM;
   private zoom = 0;
   private startKhz = 0;
 
@@ -103,6 +106,10 @@ export class KiwiSdrClient {
 
   get spanMaxKhz(): number {
     return this.maxFreqKhz;
+  }
+
+  get zoomLimit(): number {
+    return this.maxZoom;
   }
 
   async connect(opts: KiwiConnectOptions): Promise<void> {
@@ -155,6 +162,10 @@ export class KiwiSdrClient {
       wf.send('SET send_dB=1');
       wf.send('SET maxdb=-10 mindb=-110');
       wf.send('SET interp=13');
+      // Waterfall compression must be off. A receiver sends raw dB bytes at
+      // zoom 0 either way, but at any deeper zoom it switches to a 4-bit ADPCM
+      // packing — 517 bytes instead of 1024 — which would be drawn as noise.
+      wf.send('SET wf_comp=0');
       this.setWfSpeed(opts.wfSpeed ?? 3);
       this.setZoom(opts.zoom ?? 0, opts.startKhz ?? 0);
     } catch {
@@ -207,7 +218,11 @@ export class KiwiSdrClient {
     const bins = data.subarray(16);
     if (bins.length > 0) {
       this.sawWaterfall = true;
-      this.events.onWaterfall?.(new Uint8Array(bins));
+      const row = new Uint8Array(bins);
+      // At any zoom above 0 the first bin comes back as a floor value far
+      // below the noise, which would draw as a black notch at the left edge.
+      if (row.length > 1 && row[0] + 60 < row[1]) row[0] = row[1];
+      this.events.onWaterfall?.(row);
     }
   }
 
@@ -247,6 +262,18 @@ export class KiwiSdrClient {
       if (maxKhz > 100 && maxKhz !== this.maxFreqKhz) {
         this.maxFreqKhz = maxKhz;
         this.events.onSpan?.(maxKhz);
+      }
+    }
+
+    // Receivers advertise their own zoom ceiling, which can be well under 14.
+    const zoomMax = parseInt(info.zoom_max ?? '', 10);
+    const zoomCap = parseInt(info.zoom_cap ?? '', 10);
+    const limits = [zoomMax, zoomCap].filter((v) => Number.isFinite(v) && v > 0);
+    if (limits.length > 0) {
+      const limit = Math.min(KIWI_MAX_ZOOM, ...limits);
+      if (limit !== this.maxZoom) {
+        this.maxZoom = limit;
+        this.events.onZoomLimit?.(limit);
       }
     }
 
@@ -292,7 +319,7 @@ export class KiwiSdrClient {
    * `z` is `maxFreqKhz / 2^z`, always delivered as {@link WF_BINS} bins.
    */
   setZoom(zoom: number, startKhz: number): void {
-    const z = Math.min(KIWI_MAX_ZOOM, Math.max(0, Math.round(zoom)));
+    const z = Math.min(this.maxZoom, Math.max(0, Math.round(zoom)));
     const span = this.maxFreqKhz / Math.pow(2, z);
     const start = Math.min(Math.max(0, startKhz), Math.max(0, this.maxFreqKhz - span));
     this.zoom = z;
