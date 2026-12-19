@@ -99,6 +99,9 @@ export class KiwiSdrClient {
     return this.snd?.isOpen ?? false;
   }
 
+  /** Set when the receiver says it will not serve this client. */
+  private refusal: string | null = null;
+
   /** True once at least one broadband waterfall row has arrived. */
   get hasWaterfall(): boolean {
     return this.sawWaterfall;
@@ -114,6 +117,7 @@ export class KiwiSdrClient {
 
   async connect(opts: KiwiConnectOptions): Promise<void> {
     this.closing = false;
+    this.refusal = null;
     this.sawAudio = false;
     this.sawWaterfall = false;
     this.decoder.reset();
@@ -131,7 +135,8 @@ export class KiwiSdrClient {
       onClose: () => {
         if (!this.closing) {
           this.events.onStatus?.('disconnected');
-          this.events.onError?.('Receiver closed the connection');
+          // A refusal already explains itself; don't bury it under a generic one.
+          this.events.onError?.(this.refusal ?? 'Receiver closed the connection');
         }
       },
       onError: (message) => {
@@ -277,8 +282,17 @@ export class KiwiSdrClient {
       }
     }
 
-    if (info.too_busy === '1' || info.too_busy === 'true') {
-      this.events.onError?.('Receiver is full — every listener slot is in use');
+    if (info.too_busy !== undefined) {
+      // The value is how many connections of this kind the receiver still
+      // allows. Zero from a receiver that is streaming to us means it permits
+      // no third-party clients at all: firmware 1.902 serves audio for about
+      // ten seconds, sends this, and hangs up. Its own web page still works.
+      const free = parseInt(info.too_busy, 10);
+      this.refusal =
+        free === 0
+          ? 'This receiver allows no third-party clients — only its own web page. It drops other apps after a few seconds.'
+          : 'Receiver is full — every listener slot is in use';
+      this.events.onError?.(this.refusal);
     }
     if (info.badp === '1') {
       this.events.onError?.('Receiver rejected the connection (password required)');

@@ -433,7 +433,22 @@ export default function App() {
 
           {connectionError && (
             <div className="error-banner">
-              <strong>Connection problem:</strong> {connectionError}
+              <span>
+                <strong>Connection problem:</strong> {connectionError}
+              </span>
+              {activeReceiver && (
+                <button
+                  className="rx-btn"
+                  onClick={() => {
+                    const scheme = activeReceiver.port === 443 ? 'https' : 'http';
+                    void openUrl(`${scheme}://${activeReceiver.url}:${activeReceiver.port}/`).catch(
+                      () => showToast('Could not open the receiver page')
+                    );
+                  }}
+                >
+                  Open its own page
+                </button>
+              )}
             </div>
           )}
 
